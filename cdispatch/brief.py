@@ -70,9 +70,13 @@ def summary(root, config, prefix=None, project=None, state=None, limit=12):
     else:
         if not path.exists():
             path = root / 'status.json'
-        with path.open(encoding='utf-8') as stream:
-            data = JSONStream(stream).root(task_transform=lambda t: collect(*_row(t)),
-                                           retain_accounting=False)
+        try:
+            with path.open(encoding='utf-8') as stream:
+                data = JSONStream(stream).root(task_transform=lambda t: collect(*_row(t)),
+                                               retain_accounting=False)
+        except FileNotFoundError:
+            path = root / 'status.json'
+            data = {'error': 'No controller snapshot published'}
     if path.name == 'monitor.json' and data.get('monitor_schema_version') != MONITOR_SCHEMA_VERSION:
         raise ValueError('Unsupported monitor snapshot version')
     now = time.time()

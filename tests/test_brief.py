@@ -38,6 +38,13 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(self.run_cli('brief', '--state', 'FAILED')['tasks'][0]['id'], 'job')
         self.assertEqual(self.run_cli('brief', '--prefix', 'absent')['counts'], {})
 
+    def test_fresh_install_without_snapshot_reports_stale(self):
+        (self.root / 'status.json').unlink()
+        result = self.run_cli('brief')
+        self.assertTrue(result['stale'])
+        self.assertEqual(result['counts'], {})
+        self.assertEqual(result['error'], 'No controller snapshot published')
+
     def test_monitor_version_and_prefix(self):
         cache = self.root / 'monitor.json'
         cache.write_text(json.dumps(dict(self.data, monitor_schema_version=2)))
