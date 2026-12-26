@@ -27,8 +27,13 @@ def launch(attempt,interactive=False):
                 proc=subprocess.Popen(step_command(a,interactive and sys.stdin.isatty() and sys.stdout.isatty()),
                                       stdin=None if interactive else subprocess.DEVNULL)
                 stopping_since=None
+                next_lease=0
                 while proc.poll() is None:
-                    if interactive:atomic(a/'client.json',dict(time=time.time()))
+                    # Worker lease expires after 180 s. Keep cancellation
+                    # polling responsive without two durable writes per second.
+                    if interactive and time.monotonic() >= next_lease:
+                        atomic(a/'client.json',dict(time=time.time()))
+                        next_lease=time.monotonic()+10
                     if stop or (a/'cancel.json').exists():
                         if stopping_since is None:proc.terminate();stopping_since=time.time()
                         elif time.time()-stopping_since>35:proc.kill()

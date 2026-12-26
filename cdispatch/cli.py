@@ -8,6 +8,7 @@ import sys
 import time
 import uuid
 from .common import read,atomic,enqueue,request,validate,lock,tres,mib,seconds
+from .state_reader import read_status, task_records
 from .resource_report import report
 from .slurm import Slurm
 from .paths import config_path, state_root
@@ -123,6 +124,7 @@ def interactive(root,config,args):
                         for part in config.get('interactive_partitions',config['users'][config['owner']]['partitions'])])
     if args.shared:spec.update(kind='shared',interactive=True,interactive_command=command,allow_shorter_walltime=True)
     from .failure_circuits import blocked_reason
+    from .interactive_cache import snapshot as interactive_snapshot
     def check_controller(data):
         age=time.time()-data.get('heartbeat',0)
         if age>max(60,config.get('poll_interval',10)*3):
@@ -135,7 +137,7 @@ def interactive(root,config,args):
     # while serializing a large queue. Wait within the original client deadline;
     # never launch against stale Slurm data or enqueue duplicate requests.
     start=time.monotonic();waiting_for_snapshot=False
-    while not check_controller(read(root/'status.json',{})):
+    while not check_controller(interactive_snapshot(root)):
         if not waiting_for_snapshot:
             print('Waiting for a fresh Slurm snapshot; controller is alive.',file=sys.stderr,flush=True)
             waiting_for_snapshot=True
@@ -146,9 +148,9 @@ def interactive(root,config,args):
     try:
         print('Interactive '+tid+' · urgent · priority '+str(args.priority)+' · 1 CPU / '+str(args.mem)+' MiB',file=sys.stderr,flush=True)
         while time.monotonic()-start<args.wait:
-            # Release the previous whole-queue snapshot before decoding another.
+            # The admission cache excludes scientific history and execution data.
             d=None
-            d=read(root/'status.json',{});t=d.get('tasks',{}).get(tid)
+            d=interactive_snapshot(root);t=d.get('tasks',{}).get(tid)
             # Renew this exact attempt's client lease even while observations
             # refresh, so a healthy slow poll cannot look like a vanished client.
             if t and t.get('attempt'):
@@ -163,8 +165,6 @@ def interactive(root,config,args):
             if t:
                 reason=t['state']+': '+str(t.get('reason') or '')
                 if reason!=last_reason:print(reason,file=sys.stderr,flush=True);last_reason=reason
-                if t.get('attempt'):
-                    a=Path(t['attempt']);atomic(a/'client.json',dict(time=time.time()))
                 if t['state']=='RUNNING': break
                 if args.shared and t['state']=='PENDING' and t.get('selection',{}).get('shared'):break
                 if t['state'] in ('FAILED','CANCELLED','BLOCKED','SUBMIT_UNKNOWN','HELD'): raise RuntimeError(t.get('reason'))
@@ -191,7 +191,7 @@ def interactive(root,config,args):
             request(root,'cancel',tid)
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description='Personal bounded Slurm dispatcher')
+    parser=argparse.ArgumentParser(prog='cdispatch',description='Personal bounded Slurm dispatcher')
     parser.add_argument('--root',type=Path,default=state_root())
     parser.add_argument('--config',type=Path,default=config_path())
     sub=parser.add_subparsers(dest='command_name',required=True)
@@ -201,16 +201,26 @@ def main(argv=None):
     sub.add_parser('check-config',help='Validate local configuration and plugin imports without Slurm')
     p=sub.add_parser('submit');p.add_argument('spec',type=Path);p.add_argument('--id');p.add_argument('--wait-decision',type=float,default=15)
     p=sub.add_parser('limits');p.add_argument('--json',action='store_true');p.add_argument('--refresh',action='store_true')
-    p=sub.add_parser('plan');p.add_argument('spec',type=Path);p.add_argument('--json',action='store_true')
+    p=sub.add_parser('plan');p.add_argument('spec',type=Path,nargs='+',help='Independent what-if forecasts from one snapshot');p.add_argument('--json',action='store_true')
     p=sub.add_parser('forecast');source=p.add_mutually_exclusive_group(required=True);source.add_argument('--spec',type=Path);source.add_argument('--task');p.add_argument('--json',action='store_true')
-    for name in ('status','report','events'):
+    for name in ('status','report'):
         p=sub.add_parser(name);p.add_argument('--json',action='store_true')
+    p=sub.add_parser('events');p.add_argument('--json',action='store_true')
+    p.add_argument('--tail', type=int, metavar='N', help='Show only the last N journal entries')
+    p=sub.add_parser('brief',help='Compact cached queue summary (JSON)')
+    p.add_argument('--prefix',action='append',help='Task ID prefix, repeat to match any; includes terminal matches')
+    p.add_argument('--project',help='Exact project label')
+    p.add_argument('--state',help='Exact dispatcher state, including terminal states')
+    p.add_argument('--limit',type=int,default=12,help='Maximum displayed rows (0–100)')
     p=sub.add_parser('health');p.add_argument('--json',action='store_true')
-    for name in ('cancel','pause','resume','retry','show','logs','hold','run','unpin','explain'):
+    for name in ('cancel','pause','resume','retry','enable-preemption-retry','show','logs','hold','run','unpin','explain'):
         p=sub.add_parser(name);p.add_argument('id')
     p=sub.add_parser('urgent');p.add_argument('id');p.add_argument('value',choices=['on','off'])
     p=sub.add_parser('pin');p.add_argument('id');p.add_argument('--profile');p.add_argument('--user');p.add_argument('--nodes',help='comma-separated explicit nodes')
     p=sub.add_parser('priority');p.add_argument('id');p.add_argument('value',type=int)
+    p=sub.add_parser('set-users',help='Update the allowlist of unallocated batch tasks')
+    p.add_argument('--allow',required=True,help='Comma-separated authorized usernames')
+    p.add_argument('ids',nargs='+')
     p=sub.add_parser('resolve-absent');p.add_argument('id');p.add_argument('--evidence',required=True)
     p=sub.add_parser('cancel-group');p.add_argument('group')
     p=sub.add_parser('dashboard');p.add_argument('--port',type=int,default=8787)
@@ -220,7 +230,9 @@ def main(argv=None):
     p=sub.add_parser('service-start');p.add_argument('--after-current');p.add_argument('--plan',action='store_true')
     p=sub.add_parser('watch');p.add_argument('--view',choices=['overview','queue','nodes','users','limits','decisions','events'],default='overview');p.add_argument('--interval',type=float,default=3);p.add_argument('--once',action='store_true')
     p=sub.add_parser('panels');p.add_argument('--detach',action='store_true')
-    p=sub.add_parser('profiles',help='Search, qualify and assemble reusable resource profiles');p.add_argument('--library',type=Path);p.add_argument('profile_args',nargs=argparse.REMAINDER)
+    p=sub.add_parser('profiles',help='Search, qualify and assemble reusable resource profiles')
+    from . import profile_library
+    profile_library.configure_parser(p)
     p=sub.add_parser('pool-size');p.add_argument('--cpus',type=int,required=True);p.add_argument('--mem',type=lambda x:int(mib(x)),required=True)
     p=sub.add_parser('interactive');p.add_argument('--name',default='interactive');p.add_argument('--priority',type=int,default=1000)
     p.add_argument('--mem',type=lambda x:int(mib(x)),default=512);p.add_argument('--minutes',type=lambda x:int(seconds(x)/60),default=1440);p.add_argument('--wait',type=int,default=120);p.add_argument('--shared',action='store_true')
@@ -236,9 +248,7 @@ def main(argv=None):
             json.dump(cfg,stream,indent=2);stream.write('\n')
         print(args.config)
         return 0
-    if cmd=='profiles':
-        from .profile_library import main as profile_main
-        return profile_main((['--library',str(args.library)] if args.library else [])+args.profile_args)
+    if cmd=='profiles':return profile_library.run(args)
     config=read(args.config)
     if config is None:
         parser.error("Configuration not found: %s; set --config or CDISPATCH_CONFIG" % args.config)
@@ -253,12 +263,22 @@ def main(argv=None):
                 raise ValueError('Incomplete account configuration: '+user)
         print(json.dumps(dict(ok=True,plugins=check(config),root=str(root),config=str(args.config))))
         return 0
+    if cmd=='brief':
+        from .brief import summary
+        print(json.dumps(summary(root,config,tuple(args.prefix) if args.prefix else None,args.project,args.state,args.limit),
+                         ensure_ascii=False,separators=(',',':')))
+        return 0
     if cmd=='reload':
         from .runtime_control import reload_component
         return reload_component(root,args.component)
     if cmd=='health':
         from .alerts import health
-        result=health(read(root/'status.json',{}),
+        def warning_task(task):
+            # warnings() only reads these fields and the last attempt timestamp.
+            return dict(state=task['state'],spec={'name':task['spec']['name']},
+                        reason=task.get('reason'),manual_hold=task.get('manual_hold'),
+                        job_id=task.get('job_id'),attempts=task.get('attempts',[])[-1:])
+        result=health(read_status(root,transform=warning_task),
                       read(root/'telegram-status.json',{}) if config.get('telegram_settings') else None,
                       read(root/'service-status.json',{}))
         if args.json:print(json.dumps(result,ensure_ascii=False,indent=2))
@@ -268,25 +288,59 @@ def main(argv=None):
             if config.get('telegram_settings'):print('Уведомления Telegram: '+('включены' if result['telegram_notifications'] else 'выключены/нет свежего подтверждения'))
         return 0 if result['ok'] else 1
     if cmd=='submit':
-        tid=enqueue(root,read(args.spec),args.id);print(tid,flush=True)
+        spec=read(args.spec)
+        from .common import task_identifier
+        key=task_identifier(args.id) if args.id is not None else None
+        if isinstance(spec,dict) and 'id' in spec:
+            if key is None:
+                key=task_identifier(spec['id'])
+            elif key!=spec['id']:
+                print(f"Warning: --id {key!r} overrides JSON id {spec['id']!r}",file=sys.stderr)
+        tid=enqueue(root,spec,key);print(tid,flush=True)
         until=time.monotonic()+args.wait_decision
+        last_version=None
+        task=None
         while time.monotonic()<until:
-            task=read(root/'status.json',{}).get('tasks',{}).get(tid)
+            # The controller commits intake before publishing any decision.
+            # Do not parse the old queue while this submission is still in flight.
+            if (root/'inbox'/('submit-'+tid+'.json')).exists():
+                time.sleep(.5)
+                continue
+            receipt=read(root/'receipts'/('submit-'+tid+'.json'))
+            if receipt and not receipt.get('ok'):
+                raise ValueError(receipt.get('error'))
+            try:
+                stat=(root/'status.json').stat()
+                version=(stat.st_ino,stat.st_mtime_ns,stat.st_size)
+            except FileNotFoundError:
+                version=None
+            if version!=last_version:
+                task=task_records(root,tid).get('tasks',{}).get(tid)
+                last_version=version
             if task and (task.get('decision') or task.get('reason')!='new'):
                 print(json.dumps(dict(id=tid,state=task['state'],reason=task.get('reason'),decision=task.get('decision')),ensure_ascii=False,indent=2));break
-            receipt=read(root/'receipts'/('submit-'+tid+'.json'))
-            if receipt and not receipt.get('ok') and not (root/'inbox'/('submit-'+tid+'.json')).exists():raise ValueError(receipt.get('error'))
             time.sleep(.5)
         else:print('Queued locally; decision pending. Use show '+tid)
     elif cmd in ('plan','forecast'):
         from .planning import forecast,forecast_text
-        d=read(root/'status.json',{});tid=getattr(args,'task',None)
+        tid=getattr(args,'task',None)
+        from .planning import forecast_snapshot
+        d=forecast_snapshot(root,tid)
         if tid:
             matching=[key for key in d.get('tasks',{}) if key.startswith(tid)]
+            if tid in d.get('tasks',{}):matching=[tid]
             if len(matching)!=1:raise ValueError('Use an unambiguous existing task ID')
             tid=matching[0]
-        result=forecast(read(args.spec) if args.spec else None,d,config,tid)
-        print(json.dumps(result,ensure_ascii=False,indent=2) if args.json else forecast_text(result))
+        paths=args.spec if cmd=='plan' else [args.spec]
+        results=[forecast(read(path) if path else None,d,config,tid) for path in paths]
+        if len(results)==1:
+            print(json.dumps(results[0],ensure_ascii=False,indent=2) if args.json else forecast_text(results[0]))
+        elif args.json:
+            print(json.dumps([dict(spec=str(path),forecast=result) for path,result in zip(paths,results)],
+                             ensure_ascii=False,indent=2))
+        else:
+            for path,result in zip(paths,results):
+                print(str(path)+'\n'+forecast_text(result))
     elif cmd in ('daemon','tick'):
         from .daemon import Daemon
         if cmd=='daemon' and not os.environ.get('SLURM_JOB_ID'):raise RuntimeError('Use service-start; persistent controller requires a compute allocation')
@@ -299,9 +353,13 @@ def main(argv=None):
                 command=isolated_command(root,args.config,config,os.environ)
                 if command is not None:return run_isolated(command)
         Daemon(root,config).run(once=cmd=='tick')
+    elif cmd=='set-users':
+        users=args.allow.split(',')
+        token=request(root,cmd,'*',ids=args.ids,users=users)
+        print('Requested user allowlist update; receipt '+token)
     elif cmd=='limits':
         from .limits import report as limit_report
-        snapshot=Slurm(config).snapshot() if args.refresh else read(root/'status.json',{}).get('snapshot',{})
+        snapshot=Slurm(config).snapshot() if args.refresh else read_status(root,key_filter=lambda _:False).get('snapshot',{})
         if not snapshot:raise ValueError('No cached snapshot; use limits --refresh')
         if args.refresh:snapshot['time']=time.time()
         result=limit_report(snapshot,config)
@@ -344,40 +402,67 @@ def main(argv=None):
             options=['watch','--view',args.view,'--interval',str(args.interval)] if cmd=='watch' else ['panels']+(['--detach'] if args.detach else [])
             return attach(root,config,options)
         return watch(root,args.view,args.interval,args.once) if cmd=='watch' else panels(root,args.detach)
-    elif cmd in ('status','report','events','show','logs','cancel-group','explain'):
-        d=read(root/'status.json',{})
-        if cmd=='status': print(json.dumps(d,indent=2) if args.json else status_text(d))
-        elif cmd=='report':print(json.dumps(report(d),indent=2))
-        elif cmd=='events':
-            print((root/'events.jsonl').read_text() if (root/'events.jsonl').exists() else '')
-        elif cmd=='cancel-group':
-            token=request(root,'cancel-group',args.group)
-            print('Requested group cancellation '+args.group+'; receipt '+token)
+    elif cmd=='events':
+        path=root/'events.jsonl'
+        if args.tail is not None and args.tail<0:raise ValueError('--tail must be nonnegative')
+        if path.exists():
+            if args.tail is not None:
+                return subprocess.run(['tail','-n',str(args.tail),'--',str(path)]).returncode
+            with path.open(encoding='utf-8') as events:
+                import shutil
+                shutil.copyfileobj(events,sys.stdout)
+        print()
+    elif cmd=='cancel-group':
+        token=request(root,'cancel-group',args.group)
+        print('Requested group cancellation '+args.group+'; receipt '+token)
+    elif cmd=='status':
+        if args.json:
+            from .state_reader import write_status_json
+            write_status_json(root/'status.json',sys.stdout)
         else:
-            ids=[tid for tid in d.get('tasks',{}) if tid.startswith(args.id)]
-            if args.id in d.get('tasks',{}):ids=[args.id]
-            if len(ids)!=1: raise ValueError('Use unambiguous task ID')
-            task=d['tasks'][ids[0]]
-            if cmd=='show':
-                from .task_history import TaskHistory
-                task=TaskHistory(root).load(task)
-            if cmd=='logs':
-                log=Path(task['attempt'])/'application.log'
-                with log.open('rb') as f:
-                    f.seek(max(0,log.stat().st_size-65536));print(f.read().decode(errors='replace'))
-            elif cmd=='explain':
-                print(json.dumps({k:task.get(k) for k in ('id','state','reason','decision','pending_advice','placement_override','cancel_error')},ensure_ascii=False,indent=2))
-            else:print(json.dumps(task,indent=2))
+            def status_row(t):
+                spec=t['spec']
+                sel=t.get('selection') or {}
+                return dict(id=t['id'],state=t['state'],created=t['created'],job_id=t.get('job_id') or '-',
+                            spec=dict(priority=spec['priority'],labels=spec.get('labels',{})),
+                            selection=dict(profile={'name':(sel.get('profile') or {}).get('name','-')},
+                                           nodes=sel.get('nodes',[])),reason=t.get('reason',''))
+            print(status_text(read_status(root,transform=status_row)))
+    elif cmd=='report':
+        def usage_row(task):
+            return dict(spec={'labels':task['spec'].get('labels',{})},
+                        attempts=[{'job_id':a.get('job_id'),'shared':a.get('shared')}
+                                  for a in task['attempts']])
+        print(json.dumps(report(read_status(root,transform=usage_row,accounting=True)),indent=2))
+    elif cmd in ('show','logs','explain'):
+        d=task_records(root,args.id,allow_prefix=True)
+        ids=[tid for tid in d.get('tasks',{}) if tid.startswith(args.id)]
+        if args.id in d.get('tasks',{}):ids=[args.id]
+        if len(ids)!=1: raise ValueError('Use unambiguous task ID')
+        task=d['tasks'][ids[0]]
+        if cmd=='show':
+            from .task_history import TaskHistory
+            task=TaskHistory(root).load(task)
+        if cmd=='logs':
+            if not task.get('attempt'):raise ValueError('No application log yet for '+task['id']+' ('+task['state']+')')
+            log=Path(task['attempt'])/'application.log'
+            with log.open('rb') as f:
+                f.seek(max(0,log.stat().st_size-65536));print(f.read().decode(errors='replace'))
+        elif cmd=='explain':
+            print(json.dumps({k:task.get(k) for k in ('id','state','reason','decision','pending_advice','placement_override','cancel_error')},ensure_ascii=False,indent=2))
+        else:print(json.dumps(task,indent=2))
     else:
-        tid=getattr(args,'id','*');d=read(root/'status.json',{})
+        tid=getattr(args,'id','*')
         if tid!='*':
+            d=task_records(root,tid,allow_prefix=True)
             ids=[x for x in d.get('tasks',{}) if x.startswith(tid)]
             if tid in d.get('tasks',{}):ids=[tid]
+            if len(ids)>1:raise ValueError('Use unambiguous task ID')
             if len(ids)==1:tid=ids[0]
         extra={k:getattr(args,k) for k in ('value','evidence','scope') if hasattr(args,k)}
         if cmd=='urgent':extra['value']=args.value=='on'
         if cmd=='pin':extra={k:getattr(args,k) for k in ('profile','user') if getattr(args,k)};extra['nodes']=args.nodes.split(',') if args.nodes else None
-        request(root,cmd,tid,**extra);print('Requested '+cmd+' '+tid)
+        token=request(root,cmd,tid,**extra);print('Requested '+cmd+' '+tid+'; receipt '+token)
     return 0
 
 if __name__=='__main__':

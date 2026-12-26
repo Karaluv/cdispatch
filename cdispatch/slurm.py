@@ -30,7 +30,7 @@ class Slurm:
         account_jobs=[j for j in jobs if j.get('Account') in {u['account'] for u in self.config['users'].values()}]
         queue_keys=('JobId','JobState','Reason','Partition','Priority','StartTime','SchedNodeList','ReqNodeList','ReqTRES','NumNodes','UserId','Account','QOS')
         queue_jobs=[{k:j.get(k,'') for k in queue_keys} for j in jobs if j.get('JobState')=='PENDING']
-        limit_keys=queue_keys+('AllocTRES','NumCPUs','ArrayTaskId','ArrayJobId','AssociationId','NodeList')
+        limit_keys=queue_keys+('AllocTRES','NumCPUs','ArrayTaskId','ArrayJobId','AssociationId','NodeList','EndTime')
         limit_jobs=[{k:j.get(k,'') for k in limit_keys} for j in jobs]
         jobs=[j for j in jobs if j.get('UserId','').split('(')[0] in self.config['users']]
         steps=[];service=self.config.get('service_job_id')

@@ -24,13 +24,46 @@ def read(path, default=None):
     except FileNotFoundError:
         return default
 
-def atomic(path, data):
+def _write_snapshot(stream, data):
+    """Use the C encoder a record at a time, without a queue-sized string."""
+    encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode
+    stream.write('{')
+    for index, (key, value) in enumerate(data.items()):
+        stream.write(',\n' if index else '\n')
+        stream.write(encode(key) + ':')
+        if key == 'tasks':
+            stream.write('{')
+            for pos, (tid, task) in enumerate(value.items()):
+                stream.write(',\n' if pos else '\n')
+                stream.write(encode(tid) + ':' + encode(task))
+            stream.write('}')
+        elif key in ('accounting', 'events'):
+            stream.write('[')
+            for pos, item in enumerate(value):
+                stream.write(',\n' if pos else '\n')
+                stream.write(encode(item))
+            stream.write(']')
+        else:
+            stream.write(encode(value))
+    stream.write('\n}')
+
+
+def atomic(path, data, *, snapshot=False, compact=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name('.' + path.name + '.' + uuid.uuid4().hex)
-    with tmp.open('x') as f:
-        f.write(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))
-        f.write('\n'); f.flush(); os.fsync(f.fileno())
+    with tmp.open('x', encoding='utf-8', buffering=1024*1024 if snapshot else -1) as f:
+        try:
+            if snapshot:
+                _write_snapshot(f, data)
+            else:
+                f.write(json.dumps(data, ensure_ascii=False, indent=None if compact else 2, allow_nan=False))
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     os.replace(tmp, path)
     fd = os.open(str(path.parent), os.O_RDONLY)
     try: os.fsync(fd)
@@ -82,6 +115,15 @@ def command(value, name):
 def validate(spec):
     if not isinstance(spec,dict): raise ValueError('Expected task object')
     s=json.loads(json.dumps(spec,allow_nan=False))
+    notify = s.get('notify_telegram', False)
+    if type(notify) is not bool:
+        raise ValueError('notify_telegram must be boolean')
+    messages = s.get('telegram_messages', {})
+    if not isinstance(messages, dict) or set(messages) - {'start', 'finish'}:
+        raise ValueError('telegram_messages accepts only start and finish')
+    for message in messages.values():
+        if not isinstance(message, str) or not message.strip() or len(message) > 1000:
+            raise ValueError('Telegram messages must contain 1–1000 characters of text')
     for key in ('name','workdir','profiles'):
         if not s.get(key): raise ValueError('Missing '+key)
     if not Path(s['workdir']).is_absolute(): raise ValueError('workdir must be absolute')
@@ -109,16 +151,20 @@ def validate(spec):
         s['max_attempts']=1
     placement=s.get('placement',{})
     if not isinstance(placement,dict):raise ValueError('placement must be an object')
-    unknown=set(placement)-{'policy','preferred_nodes','preferred_partitions','allow_fallback','avoid_gpu_nodes','preempt_for_speed','allow_planned_backfill','preferred_cpu_counts'}
+    unknown=set(placement)-{'policy','preferred_nodes','preferred_partitions','allow_fallback','avoid_gpu_nodes','preempt_for_speed','allow_planned_backfill','preferred_cpu_counts','preempt_for_cpu_capacity'}
     if unknown:raise ValueError('Unknown placement keys: '+', '.join(sorted(unknown)))
     if 'preferred_cpu_counts' in placement:validate_cpu_preference(placement['preferred_cpu_counts'])
     if type(placement.get('allow_planned_backfill',False)) is not bool:raise ValueError('placement.allow_planned_backfill must be boolean')
     if placement.get('policy','auto') not in ('auto','economy','fast'):raise ValueError('placement.policy must be auto, economy or fast')
     for key in ('preferred_nodes','preferred_partitions'):
         if key in placement and (not isinstance(placement[key],list) or any(not isinstance(x,str) or not re.fullmatch(r'[\w.-]+',x) for x in placement[key])):raise ValueError('placement.'+key+' must contain explicit names')
-    for key in ('allow_fallback','avoid_gpu_nodes','preempt_for_speed'):
+    for key in ('allow_fallback','avoid_gpu_nodes','preempt_for_speed','preempt_for_cpu_capacity'):
         if key in placement and type(placement[key]) is not bool:raise ValueError('placement.'+key+' must be boolean')
     if placement.get('allow_fallback') is False and not (placement.get('preferred_nodes') or placement.get('preferred_partitions')):raise ValueError('No placement preferences to restrict')
+    if placement.get('preempt_for_cpu_capacity') and (
+            s.get('kind','batch')!='batch' or s.get('experimental') or s.get('force_displace_tasks')
+            or not (s.get('urgent') or 'urgent' in s.get('tags',[]))):
+        raise ValueError('preempt_for_cpu_capacity requires an urgent nonexperimental batch task without forced cancellation')
     if placement.get('preempt_for_speed') and (placement.get('policy')!='fast' or not (s.get('urgent') or 'urgent' in s.get('tags',[]) or s.get('kind')=='interactive')):raise ValueError('preempt_for_speed requires urgent and placement.policy=fast')
     s.setdefault('tags',[]);
     if not isinstance(s['tags'],list) or any(not isinstance(x,str) for x in s['tags']):raise ValueError('tags must be strings')
@@ -145,6 +191,13 @@ def validate(spec):
     if not isinstance(s['depends_on'],list) or any(not isinstance(x,str) for x in s['depends_on']): raise ValueError('depends_on must be task IDs')
     if not isinstance(s['group'],str): raise ValueError('group must be string')
     if type(s['max_attempts']) is not int or not 1 <= s['max_attempts'] <= 20: raise ValueError('max_attempts must be 1..20')
+    if 'retry_on_preemption' in s:
+        if type(s['retry_on_preemption']) is not bool:
+            raise ValueError('retry_on_preemption must be boolean')
+        if s['retry_on_preemption'] and (s['kind']!='batch' or s.get('experimental')
+                or s.get('adopt_job') or s.get('preemptible')
+                or s.get('restart_from_scratch_safe') is not True):
+            raise ValueError('retry_on_preemption requires a batch task with a safe fresh restart')
     for key in ('validate_command','checkpoint_command','checkpoint_validate_command','resume_command'):
         if key in s: command(s[key],key)
     if s.get('preemptible'):

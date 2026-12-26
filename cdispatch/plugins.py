@@ -63,7 +63,8 @@ def prepare_spec(spec, config):
                     raise ValueError('Delegated task must have no admissible profiles')
                 return result
             result = validate(result)
-    return result
+    from .capacity import apply_walltime_rules
+    return apply_walltime_rules(result, config)
 
 
 def expected_failure(task, slurm_state, job_id, config):

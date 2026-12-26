@@ -54,8 +54,15 @@ def check(root, config):
             service=read(root/'service-status.json',{})
             job=next((j for j in status.get('snapshot',{}).get('jobs',[])
                       if j.get('JobId')==service.get('job_id') and j.get('JobState')=='RUNNING'),{})
-            try:remaining=datetime.fromisoformat(job['EndTime']).timestamp()-time.time()
-            except (KeyError,ValueError):remaining=None
+            # Slurm EndTime is local to the host that collected it. Prefer
+            # the matching compute node's duration over parsing UTC as MSK.
+            pool=(status.get('snapshot') or {}).get('shared_pool') or {}
+            minutes=pool.get('remaining_minutes')
+            if job and pool.get('job_id')==job['JobId'] and isinstance(minutes,int) and minutes>0:
+                remaining=minutes*60
+            else:
+                try:remaining=datetime.fromisoformat(job['EndTime']).timestamp()-time.time()
+                except (KeyError,ValueError):remaining=None
             lead=config.get('service_renew_before_minutes',0)*60
             if not resizing and lead and remaining is not None and 0<remaining<=lead:
                 from .cli import service_start

@@ -256,9 +256,8 @@ def build(root,identifiers,base,context,experimental=False,allow_unmeasured=Fals
     return validate(task)
 
 
-def main(argv=None):
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--library',type=Path,default=DEFAULT)
+def configure_parser(parser):
+    parser.add_argument('--library',type=Path,default=profile_root())
     sub=parser.add_subparsers(dest='action',required=True)
     p=sub.add_parser('search')
     for key in ('program','workload','hardware','status','gpu-type'):p.add_argument('--'+key)
@@ -271,7 +270,10 @@ def main(argv=None):
     p=sub.add_parser('pinning-check');p.add_argument('id');p.add_argument('preset')
     sub.add_parser('pinning-list')
     sub.add_parser('validate')
-    args=parser.parse_args(argv);root=args.library
+
+
+def run(args):
+    root=args.library
     if args.action=='search':
         items=search(root,args.program,args.workload,args.hardware,args.status,args.gpu_type)
         if args.json:print(json.dumps(items,ensure_ascii=False,indent=2))
@@ -296,6 +298,12 @@ def main(argv=None):
             p=read(path)
             if p:print(p['id']+': '+p.get('description',''))
     elif args.action=='validate':print(str(len(search(root)))+' profiles valid')
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description=__doc__)
+    configure_parser(parser)
+    return run(parser.parse_args(argv))
 
 
 if __name__=='__main__':main()

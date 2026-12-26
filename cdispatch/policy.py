@@ -68,15 +68,47 @@ def host_matches(expression, name):
     return False
 
 
+def backfill_policy(spec, profile, config):
+    """Return admission provenance. Never alter the submitted placement or shape."""
+    explicit = spec.get('placement', {}).get('allow_planned_backfill')
+    if explicit is True:
+        return 'explicit'
+    if spec['kind'] != 'batch' or profile.get('gpus_per_node'):
+        return None
+    policy = config.get('capacity_policy', {})
+    part = profile['partition']
+    if spec.get('id') in policy.get('planned_cpu_tasks', {}).get(part, ()):
+        return 'task'
+    if spec.get('experimental') or spec.get('adopt_job') or profile.get('nodes') != 1:
+        return None
+    if explicit is None and policy.get('automatic_cpu_backfill') is True:
+        return 'automatic-cpu'
+    for rule in policy.get('planned_cpu_rules', ()):
+        if explicit is False and rule.get('override_disabled') is not True:
+            continue
+        if (rule.get('group') and spec.get('group') == rule['group']
+                and rule.get('labels') and all(spec.get('labels', {}).get(k) == v
+                                                for k, v in rule['labels'].items())
+                and profile.get('name') and rule.get('profiles', {}).get(part) == profile['name']
+                and rule.get('shape') and all(profile.get(k) == v for k, v in rule['shape'].items())):
+            return 'campaign-cpu'
+    return None
+
+
 def planned_backfill_fits(node, profile, snapshot, config):
     """An opt-in PLANNED node needs a known, fresh, bounded backfill window."""
     now = time.time()
     stamp = snapshot.get('time')
-    if stamp is None or now - stamp > max(30, 2 * config.get('poll_interval', 10)):
+    if stamp is None or not 0 <= now - stamp <= max(30, 2 * config.get('poll_interval', 10)):
         return False
     if not config.get('respect_slurm_reservations', True):
         return False
     finish = now + profile['wall_minutes'] * 60 + config.get('backfill_margin_seconds', 120)
+    deadline = planned_start(node, snapshot)
+    return deadline is not None and deadline > finish
+
+
+def planned_start(node, snapshot):
     starts = []
     for job in snapshot.get('queue_jobs', []):
         if job.get('JobState') != 'PENDING' or not host_matches(job.get('SchedNodeList'), node):
@@ -84,9 +116,9 @@ def planned_backfill_fits(node, profile, snapshot, config):
         try:
             start = datetime.fromisoformat(job.get('StartTime', '')).timestamp()
         except (TypeError, ValueError):
-            return False
+            return None
         starts.append(start)
-    return bool(starts) and min(starts) > finish
+    return min(starts, default=None)
 
 
 def reservation_blockers(node, profile, snapshot, config):

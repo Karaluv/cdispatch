@@ -2,4 +2,7 @@
 set -eu
 base=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 export PYTHONPATH="$base${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -m cdispatch.cli "$@"
+# Keep relative task paths in the caller's directory while selecting this installation.
+exec python3 -c 'import runpy, sys
+sys.path.insert(0, sys.argv.pop(1))
+runpy.run_module("cdispatch.cli", run_name="__main__", alter_sys=True)' "$base" "$@"

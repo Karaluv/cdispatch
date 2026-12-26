@@ -193,9 +193,15 @@ def report(snapshot, config):
     nodes = {n['NodeName']:n for n in snapshot.get('nodes', [])
              if not any(b in n.get('State','') for b in BAD)
              and n['NodeName'] not in config.get('excluded_nodes', [])}
+    planned = {n['NodeName']:n for n in snapshot.get('nodes', [])
+               if 'PLANNED' in n.get('State','')
+               and not any(b in n['State'] for b in BAD if b!='PLANNED')
+               and n['NodeName'] not in config.get('excluded_nodes', [])}
     def capacity(partitions):
         selected = [n for n in nodes.values() if set(n.get('Partitions','').split(',')) & set(partitions)]
         return dict(node_names=sorted(n['NodeName'] for n in selected),
+                    planned_node_names=sorted(k for k,n in planned.items()
+                        if set(n.get('Partitions','').split(',')) & set(partitions)),
                     cpus=sum(int(n.get('CPUEfctv',n.get('CPUTot',0))) for n in selected),
                     gpus=sum(int(tres(n.get('CfgTRES','')).get('gres/gpu',0)) for n in selected),
                     mem_mib=sum(int(n.get('RealMemory',0)) for n in selected),

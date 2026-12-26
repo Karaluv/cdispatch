@@ -6,6 +6,7 @@ import time
 from .common import ACTIVE, TERMINAL, validate
 from .scheduler import queue_plan, preemption_plan, shape, urgent, placement_policy
 from .parent_transfer import parent_id
+from .capacity import reservation_config
 
 
 def checkpoint_barrier(tasks):
@@ -18,6 +19,8 @@ def checkpoint_barrier(tasks):
 def ready_tasks(tasks, paused=False, now=None):
     now=time.time() if now is None else now
     ready=[];blocked={}
+    occupied={os.path.realpath(t['spec'].get('resource_key',t['spec']['workdir']))
+              for t in tasks.values() if t['state'] in ACTIVE}
     for task in tasks.values():
         if task['state']!='QUEUED':continue
         s=task['spec'];reason=None;terminal=False
@@ -30,7 +33,7 @@ def ready_tasks(tasks, paused=False, now=None):
         elif any(d is None for d in deps):reason='unknown dependency'
         elif any(d['state'] in TERMINAL and d['state']!='SUCCEEDED' for d in deps):reason='dependency did not pass application validation';terminal=True
         elif any(d['state']!='SUCCEEDED' for d in deps):reason='dependencies'
-        elif any(x['id']!=task['id'] and x['state'] in ACTIVE and os.path.realpath(x['spec'].get('resource_key',x['spec']['workdir']))==os.path.realpath(s.get('resource_key',s['workdir'])) for x in tasks.values()):reason='workdir held by active task'
+        elif occupied and os.path.realpath(s.get('resource_key',s['workdir'])) in occupied:reason='workdir held by active task'
         if reason:
             blocked[task['id']]=dict(reason=reason,terminal=terminal);continue
         planning=copy.deepcopy(task);override=task.get('placement_override',{})
@@ -52,6 +55,7 @@ def ready_tasks(tasks, paused=False, now=None):
 
 
 def queue_actions(ready,tasks,snapshot,config):
+    config=reservation_config(ready,snapshot,config)
     plan,decisions=queue_plan(ready,snapshot,config,all_tasks=tasks)
     selections=dict(plan)
     ordered=sorted(ready,key=lambda t:(not urgent(t['spec']),-t['spec']['priority'],t['created']))
@@ -62,8 +66,20 @@ def queue_actions(ready,tasks,snapshot,config):
     return plan,decisions,None
 
 
+def forecast_snapshot(root, query=None):
+    """Terminal records answer dependency and parent state checks only.
+    Keep complete records for requested IDs and every nonterminal competitor.
+    """
+    from .state_reader import read_status
+    def project(task):
+        if task['state'] in TERMINAL and not (query and task['id'].startswith(query)):
+            return {'id': task['id'], 'state': task['state']}
+        return task
+    return read_status(root, transform=project)
+
+
 def forecast(spec,data,config,task_id=None):
-    now=time.time();snapshot=data.get('snapshot') or {};tasks=copy.deepcopy(data.get('tasks',{}))
+    now=time.time();snapshot=data.get('snapshot') or {};tasks=data.get('tasks',{})
     if task_id:
         if task_id not in tasks:raise ValueError('Unknown task ID')
         task=tasks[task_id]
@@ -71,7 +87,6 @@ def forecast(spec,data,config,task_id=None):
         spec=validate(spec);task_id='forecast-request'
         while task_id in tasks:task_id+='-new'
         task=dict(id=task_id,spec=spec,state='QUEUED',created=now,attempts=[],reason='forecast')
-        tasks[task_id]=task
     spec=task['spec']
     result=dict(task=task_id,name=spec['name'],experimental=spec.get('experimental',False),policy=placement_policy(spec),
                 snapshot_age_seconds=round(now-snapshot.get('time',0),1),selection=None,pause=[],would_submit=False,
@@ -83,6 +98,10 @@ def forecast(spec,data,config,task_id=None):
     from .failure_circuits import blocked_reason, filter_ready
     circuit_reason=blocked_reason(data,task)
     if circuit_reason:result.update(reason=circuit_reason);return result
+    # ready_tasks copies candidates before applying overrides. Other records are read-only.
+    if task_id not in tasks:
+        tasks=dict(tasks)
+        tasks[task_id]=task
     waiting=checkpoint_barrier(tasks)
     if waiting:result.update(reason='waiting for checkpoint completion for '+', '.join(waiting));return result
     ready,blocked=ready_tasks(tasks,data.get('paused',False),now)

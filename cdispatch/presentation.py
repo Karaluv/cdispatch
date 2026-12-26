@@ -1,8 +1,5 @@
 """Compact cache-only bot views; allocations are counted once per Slurm job."""
 import html
-import re
-import json
-from pathlib import Path
 import time
 from .common import tres, mib, TERMINAL
 
@@ -44,16 +41,36 @@ def reason(value):
     if 'Priority' in value:return 'Ждёт своей очереди в Slurm'
     return value.replace('_',' ')[:150]
 
-def free(data):
+def available_nodes(data):
     nodes={n['NodeName']:n for n in (data.get('snapshot') or {}).get('nodes',[]) if not any(s in n.get('State','') for s in BAD)}
     physical=data.get('physical_capacity')
     if physical is not None:nodes={k:n for k,n in nodes.items() if k in physical.get('node_names',[])}
+    return nodes
+
+
+def free(data):
     vals=[]
-    for n in nodes.values():
+    for n in available_nodes(data).values():
         cfg=tres(n.get('CfgTRES',''));used=tres(n.get('AllocTRES',''))
         def gpu(tr):return int(tr['gres/gpu']) if 'gres/gpu' in tr else sum(int(v) for k,v in tr.items() if k.startswith('gres/gpu:'))
         vals.append((max(0,int(n.get('CPUEfctv',n.get('CPUTot',0)))-int(n.get('CPUAlloc',0))),max(0,int(n.get('RealMemory',0))-int(n.get('AllocMem',0))),max(0,gpu(cfg)-gpu(used))))
     return tuple(sum(v[i] for v in vals) for i in range(3))
+
+def planned_cpu_rows(data):
+    from .policy import planned_start
+    snap=data.get('snapshot') or {}
+    names=set((data.get('physical_capacity') or {}).get('planned_node_names',[]))
+    nodes={n['NodeName']:n for n in snap.get('nodes',[]) if n['NodeName'] in names}
+    rows=[]
+    for name,n in sorted(nodes.items()):
+        cpus=int(n.get('CPUEfctv',n.get('CPUTot',0)))-int(n.get('CPUAlloc',0))
+        if cpus<=0:continue
+        deadline=planned_start(name,snap)
+        margin=data.get('config',{}).get('backfill_margin_seconds',120)
+        minutes=int((deadline-time.time()-margin)//60) if deadline else 0
+        window=f'до {minutes} мин с запасом' if minutes>0 else 'окно не подтверждено'
+        rows.append(f'{html.escape(name)} · {cpus} CPU · {window}')
+    return ['<b>Отдельно на узлах PLANNED</b>',*rows] if rows else []
 
 def status(data):
     esc=lambda s:html.escape(str(s))
@@ -70,6 +87,16 @@ def status(data):
     if cap is not None:
         rows.insert(3,'Слоты заданий: <b>'+str(occupied)+'/'+str(cap)+'</b>'+(' · новые jobs ждут освобождения слота' if occupied>=cap else ' · свободно '+str(cap-occupied)))
 
+    from .capacity import free_host
+    largest=max((free_host(n)[0] for n in available_nodes(data).values()),default=0)
+    rows[3:3]=[f'Максимум на одном обычном узле: {max(0,largest)} CPU',*planned_cpu_rows(data)]
+    slots=[]
+    for user,limits in data.get('user_limits',{}).items():
+        if limits.get('jobs') is None:continue
+        used=usage((data.get('snapshot') or {}).get('jobs',[]),user)['jobs']
+        slots.append(f'{esc(user)} {used}/{limits["jobs"]}')
+    if slots:
+        rows.insert(rows.index(''), ' · '.join(slots))
     groups={}
     for jid,j in jobs.items():
         name='Служба' if j.get('JobName')=='cd-service' else group(by_job[jid]) if jid in by_job else j.get('JobName','Внешнее задание')
@@ -78,8 +105,13 @@ def status(data):
         entry[3]+=1
     for name,v in groups.items():rows.append(esc(name)+': <b>'+fmt(v)+'</b>'+(' · '+str(v[3])+' jobs' if v[3]>1 else ''))
     if not groups:rows.append('Выделений нет.')
-    waiting=[t for t in data.get('tasks',{}).values() if t.get('state') in ('QUEUED','PENDING','HELD','PAUSED')]
-    rows+=['','Ожидают: '+str(len(waiting))+' · ресурсы не включены в расход.', 'Автозапуск: '+('⏸ пауза' if data.get('paused') else '🟢 включён'), 'Снимок '+time.strftime('%H:%M:%S',time.localtime((data.get('snapshot') or {}).get('time',0)))]
+    from collections import Counter
+    counts=Counter(t.get('state') for t in data.get('tasks',{}).values())
+    deps=sum(t.get('state')=='QUEUED' and t.get('reason')=='dependencies'
+             for t in data.get('tasks',{}).values())
+    rows+=['',f"В очереди: {counts['QUEUED']} · из них ждут зависимостей: {deps}",
+           f"В Slurm PENDING: {counts['PENDING']} · HELD: {counts['HELD']} · PAUSED: {counts['PAUSED']}",
+           'Автозапуск: '+('⏸ пауза' if data.get('paused') else '🟢 включён'), 'Снимок '+time.strftime('%H:%M:%S',time.localtime((data.get('snapshot') or {}).get('time',0)))]
     if data.get('circuit'):rows.append('🔴 Запуски заблокированы: '+esc(data['circuit']))
     return '\n'.join(rows)
 

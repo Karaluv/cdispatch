@@ -15,6 +15,7 @@ from .policy import pending_advice, feedback, host_matches
 from .plugins import expected_failure, check as check_plugins
 from .failure_circuits import update_circuits, filter_ready, blocked_reason
 from .state_reader import read_scheduler_state
+from .capacity import checkpoint_attempt_allowed
 
 class Daemon:
     def __init__(self,root,config,backend=None):
@@ -48,8 +49,21 @@ class Daemon:
             f.write(json.dumps(e,ensure_ascii=False)+'\n');f.flush();os.fsync(f.fileno())
 
     def save(self):
+        from .task_notifications import collect, publish
+        collect(self.state)
         if self.history:self.history.compact(self.state)
-        atomic(self.root/'state.json',self.state)
+        atomic(self.root/'state.json',self.state,snapshot=True)
+        publish(self.root, self.state)
+        # A reserved interactive step becomes visible only after its state is
+        # durable, without waiting for whole-history status serialization.
+        try:
+            from .interactive_cache import publish
+            publish(self.root,self.state,self.snapshot,self.error,self.config.get('service_job_id'))
+            (self.root/'interactive-cache-error.json').unlink(missing_ok=True)
+        except Exception as error:
+            # Observer failure cannot turn an acknowledged sbatch into UNKNOWN.
+            try:atomic(self.root/'interactive-cache-error.json',dict(time=time.time(),error=str(error)))
+            except OSError:pass
 
     def ingest(self):
         # Bound inbox work so durable saves cannot starve snapshots.
@@ -62,6 +76,7 @@ class Daemon:
             except (OSError,ValueError):return 0,0
         pending=sorted((self.root/'inbox').glob('*.json'),key=inbox_order)
         deadline=time.monotonic()+5
+        completed=[]
         for index,path in enumerate(pending):
             if index and time.monotonic()>=deadline:break
             try:
@@ -117,9 +132,36 @@ class Daemon:
                     self.event(None,'GROUP_CANCEL_REQUESTED',group=tid)
                 elif op=='transfer-parent':
                     from .parent_transfer import transfer
-                    children=transfer(tasks,tid,r['new_parent'],self.config['owner'],self.config.get('controller_transfer_stages',['controller']))
+                    children=transfer(tasks,tid,r['new_parent'],self.config['owner'])
                     self.event(tid,'CHILDREN_TRANSFERRED',new_parent=r['new_parent'],children=children)
                     self.save()
+                elif op=='set-users':
+                    ids=r.get('ids')
+                    users=r.get('users')
+                    if (not isinstance(ids,list) or not ids or not isinstance(users,list)
+                            or not users or any(not isinstance(user,str) for user in users)):
+                        raise ValueError('Expected task IDs and a nonempty user allowlist')
+                    ids=list(dict.fromkeys(task_identifier(item) for item in ids))
+                    users=list(dict.fromkeys(users))
+                    for user in users:
+                        account=self.config['users'].get(user,{})
+                        if not account.get('enabled') or not account.get('authorized'):
+                            raise ValueError('Unauthorized dispatch user: '+user)
+                    selected=[]
+                    for item in ids:
+                        task=tasks.get(item)
+                        if (not task or task['state'] not in ('QUEUED','HELD')
+                                or task.get('job_id') or task.get('cancel_requested')):
+                            raise ValueError('User allowlist can change only before allocation: '+item)
+                        if task['spec']['kind']!='batch' or task.get('checkpoint'):
+                            raise ValueError('Expected an unallocated batch without a checkpoint: '+item)
+                        pinned=task.get('placement_override',{}).get('user')
+                        if pinned and pinned not in users:
+                            raise ValueError('Unpin existing user before updating the allowlist: '+item)
+                        selected.append(task)
+                    for task in selected:
+                        task['spec']['users']=users.copy()
+                        self.event(task['id'],'USER_ALLOWLIST_UPDATED',users=users)
                 elif op=='cancel':
                     task_identifier(tid)
                     if tid in tasks:self.cancel_intent(tasks[tid],'dispatcher cancellation')
@@ -161,28 +203,49 @@ class Daemon:
                             t['state']='QUEUED';t.pop('manual_hold',None);t['reason']='hold released';self.event(tid,'RELEASED_HOLD')
                         else:
                             if t['state']!='PAUSED' or not t.get('checkpoint'): raise ValueError('No validated paused checkpoint')
-                            if len(t['attempts'])>=t['spec']['max_attempts']: raise ValueError('Attempt budget exhausted')
+                            if not checkpoint_attempt_allowed(t): raise ValueError('Resume attempt budget exhausted')
                             t['state']='QUEUED';t['reason']='resume requested';self.event(tid,'RESUME_REQUESTED')
+                    elif op=='enable-preemption-retry':
+                        from .preemption_retry import requeue, was_preempted
+                        spec=t['spec']
+                        if (spec['kind']!='batch' or spec.get('experimental') or spec.get('adopt_job')
+                                or spec.get('preemptible') or t.get('checkpoint')):
+                            raise ValueError('Expected a batch task with a safe fresh restart')
+                        if t.get('cancel_requested') or (t['state']=='FAILED' and not was_preempted(t)):
+                            raise ValueError('Task was cancelled or failed for another reason')
+                        if t['state'] in ('SUCCEEDED','CANCELLED'):
+                            raise ValueError('Task is finished')
+                        spec.update(retry_on_preemption=True,restart_from_scratch_safe=True,
+                                    max_attempts=max(4,spec['max_attempts']))
+                        self.event(tid,'PREEMPTION_RETRY_ENABLED',max_attempts=spec['max_attempts'])
+                        requeue(self,t)
                     elif op=='retry':
                         if t['state'] not in ('FAILED','CANCELLED','BLOCKED'): raise ValueError('Not terminal')
                         if not t['spec'].get('restart_from_scratch_safe'): raise ValueError('Explicit restart_from_scratch_safe contract required')
                         if len(t['attempts'])>=t['spec']['max_attempts']: raise ValueError('Attempt budget exhausted')
                         t.pop('checkpoint',None)
                         for key in ('cancel_requested','cancel_reason','cancel_sent_job_id','cancel_last_attempt','cancel_error'):t.pop(key,None)
-                        t['state']='QUEUED';self.event(tid,'RETRY_REQUESTED')
+                        t['state']='QUEUED';t['reason']='retry requested';self.event(tid,'RETRY_REQUESTED')
+                        if t['spec'].get('retry_on_preemption'):
+                            from .preemption_retry import restore_dependents
+                            restore_dependents(self,tid)
                     elif op=='priority': t['spec']['priority']=int(r['value']);self.event(tid,'PRIORITY',value=r['value'])
                     elif op=='resolve-absent':
                         if t['state'] not in ('SUBMITTING','SUBMIT_UNKNOWN'): raise ValueError('Not ambiguous')
                         if not r.get('evidence'): raise ValueError('Document external evidence that sbatch did not accept job')
                         t['state']='FAILED';t['reason']='operator confirmed no submitted job';self.event(tid,'RESOLVED_ABSENT',evidence=r['evidence'])
                     else: raise ValueError('Unknown operation '+op)
-                # Persist before removing inbox request. Submit is naturally idempotent.
-                self.save()
-                atomic(self.root/'receipts'/path.name,dict(ok=True,time=time.time(),request=r))
+                completed.append((path,dict(ok=True,time=time.time(),request=r)))
             except Exception as e:
                 self.event(None,'REQUEST_REJECTED',path=path.name,error=str(e))
-                self.save();atomic(self.root/'receipts'/path.name,dict(ok=False,error=str(e)))
-            path.unlink()
+                completed.append((path,dict(ok=False,error=str(e))))
+        # Commit the bounded intake transaction before publishing any receipts.
+        # A failed save leaves every request intact for idempotent replay.
+        if completed:
+            self.save()
+            for path,receipt in completed:
+                atomic(self.root/'receipts'/path.name,receipt)
+                path.unlink()
 
     def cancel_intent(self,t,reason):
         if t['state'] in TERMINAL or t.get('cancel_requested'):return
@@ -195,16 +258,24 @@ class Daemon:
         # Cancellation and orphan cleanup run even while admissions are paused,
         # rate limited, or blocked by an ambiguous submission/snapshot failure.
         tasks=self.state['tasks']
+        from .parent_transfer import parent_id
+        new_intent=False
         changed=True
         while changed:
             changed=False
             for child in tasks.values():
-                from .parent_transfer import parent_id
+                if child['state'] in TERMINAL:continue
                 parent=tasks.get(parent_id(child))
                 if (parent and (parent['state'] in TERMINAL or parent.get('cancel_requested'))
                         and child['state'] not in TERMINAL and not child.get('cancel_requested')):
                     self.cancel_intent(child,'parent ended: '+parent['id']);changed=True
+                    new_intent=True
                     self.event(child['id'],'PARENT_ENDED',parent=parent['id'])
+        # No cancellation side effect on the common path. The tick commits
+        # after scheduling, with independent saves before external actions.
+        if not new_intent and not any(t['state'] in ACTIVE and t.get('cancel_requested')
+                                      for t in tasks.values()):
+            return
         self.save()  # Intent must survive a crash or timeout during scancel.
         now=time.time()
         for t in tasks.values():
@@ -229,6 +300,9 @@ class Daemon:
 
     def pause(self,t,automatic):
         if t['state']!='RUNNING' or not t['spec'].get('preemptible'): raise ValueError('Task is not a running checkpointable task')
+        from .capacity import automatic_displacement_allowed
+        if automatic and not automatic_displacement_allowed(t,self.snapshot,self.config):
+            raise ValueError('Automatic pause blocked by long-running job protection')
         t['pause_requested']=time.time();t['auto_resume']=automatic;self.save()
         self.slurm.pause(t['user'],t['job_id']);t['state']='PAUSING'
         self.event(t['id'],'CHECKPOINT_REQUESTED',automatic=automatic)
@@ -325,13 +399,16 @@ class Daemon:
                 final='FAILED';reason='external cancellation' if base=='CANCELLED' else 'Slurm '+raw
             t['state']=final;t['reason']=reason
             t['attempts'][-1].update(state=final,accounting=r,result=result)
-            expected_budget=final=='FAILED' and expected_failure(t,raw,t.get("job_id"),self.config)
+            expected_budget=final=='FAILED' and expected_failure(t,raw,t.get('job_id'),self.config)
             self.event(t['id'],'TERMINAL',state=final,reason=reason,slurm_state=raw,exit_code=r['exit_code'],
                        job_id=t['job_id'],external=base=='CANCELLED' and not t.get('cancel_requested'),
                        expected_time_budget=expected_budget,
                        cancellation_actor=raw.partition(' by ')[2] or None)
-            if final=='PAUSED' and t.pop('auto_resume',False) and len(t['attempts'])<t['spec']['max_attempts']:
+            if final=='PAUSED' and t.pop('auto_resume',False) and checkpoint_attempt_allowed(t):
                 t['state']='QUEUED';t['not_before']=time.time()+self.config['poll_interval']
+            elif final=='FAILED' and base=='PREEMPTED':
+                from .preemption_retry import requeue
+                requeue(self,t)
         if self.state.get('circuit','').startswith('ambiguous') and not any(t['state'] in ('SUBMITTING','SUBMIT_UNKNOWN') for t in self.state['tasks'].values()):
             self.state.pop('circuit',None)
         update_circuits(self)
@@ -355,11 +432,24 @@ class Daemon:
             try:self.slurm.prepare(selection['user'],a,t['spec']['workdir'])
             except Exception as e:
                 t['state']='HELD';t['reason']='delegated access preflight: '+str(e);self.event(t['id'],'DELEGATED_ACCESS_BLOCKED',error=str(e));return
+        before=copy.deepcopy(t) if selection.get('backfill') else None
         t.update(state='SUBMITTING',attempt=str(a),job_name=name,user=selection['user'],selection=selection)
         t.pop('manual_dispatch',None)
         t.pop('job_id',None);t.pop('slurm',None)
         t['attempts'].append(dict(number=number,path=str(a),name=name,selection=selection))
         self.state['last_submit']=time.time();self.event(t['id'],'SUBMIT_INTENT',selection=selection);self.save()
+        if before is not None:
+            # Nothing has reached sbatch yet. A slow preflight or durable
+            # intent write can consume the window. Never roll back after RPC.
+            from .policy import planned_backfill_fits
+            if not all(planned_backfill_fits(n,selection['profile'],self.snapshot,self.config)
+                       for n in selection['backfill']['nodes']):
+                t.clear();t.update(before)
+                t['reason']='planned window expired before submission'
+                t.pop('decision',None)
+                self.event(t['id'],'BACKFILL_DEFERRED',reason=t['reason'])
+                self.save()
+                return
         try:
             job=self.slurm.submit(selection['user'],selection,a)
         except Exception as e:
@@ -400,6 +490,10 @@ class Daemon:
         self.state['plan']=dict(time=time.time(),assignments=plan,decisions=decisions)
         blocked_urgent=[t for t in ready if urgent(t['spec']) and not decisions[t['id']]['admitted']]
         if preemption:
+            from .capacity import automatic_displacement_allowed
+            if not all(automatic_displacement_allowed(tasks[tid],self.snapshot,self.config) for tid in preemption['victims']):
+                self.event(preemption['task'],'DISPLACEMENT_DEFERRED',reason='long-running job protection')
+                return
             tasks[preemption['task']]['waiting_checkpoint_victims']=preemption['victims'];self.save()
             forced=set(preemption.get('force_victims',[]))
             for tid in preemption['victims']:
@@ -411,7 +505,8 @@ class Daemon:
             self.save();return
         if blocked_urgent and any(t['state']=='PAUSING' and t.get('auto_resume') for t in tasks.values()):return
         if plan:
-            tid,selection=plan[0];self.submit(tasks[tid],selection)
+            from .admission_drain import submit_plan
+            submit_plan(self,plan)
         elif ready and self.config.get('auto_rebalance'):
             self.try_accelerate()
 
@@ -425,9 +520,11 @@ class Daemon:
     def try_accelerate(self):
         # MPI resizing needs application restart. Only explicitly portable, validated
         # checkpoints with measured duration estimates qualify for automatic migration.
+        from .capacity import automatic_displacement_allowed
         for t in self.state['tasks'].values():
             if t['state']!='RUNNING' or not t['spec'].get('elastic') or not t['spec'].get('preemptible'):continue
             if time.time()-t.get('pause_requested',0)<600:continue
+            if not automatic_displacement_allowed(t,self.snapshot,self.config):continue
             current=t['selection']['profile'];expected=current.get('expected_seconds')
             if not expected:continue
             from .common import seconds
@@ -465,25 +562,33 @@ class Daemon:
                      user_accounts={u:{k:a[k] for k in ('account','qos','authorized') if k in a} for u,a in self.config['users'].items() if a.get('enabled')},
                      accounting_since=time.strftime('%Y-%m-%d',time.localtime(self.state['created']-86400)),
                      last_submit=self.state.get('last_submit',0),
-                     config={k:self.config[k] for k in ('account_labels','pool_limits','limit_policy','poll_interval','submit_interval','max_pending','interactive_reserve_jobs','auto_preempt','auto_rebalance','plan_window','plan_beam','respect_slurm_reservations','respect_pending_feedback','backfill_margin_seconds','cancel_retry_interval') if k in self.config})
+                     config={k:self.config[k] for k in ('account_labels','pool_limits','limit_policy','poll_interval','submit_interval','max_pending','interactive_reserve_jobs','auto_preempt','auto_rebalance','plan_window','plan_beam','respect_slurm_reservations','respect_pending_feedback','backfill_margin_seconds','cancel_retry_interval','capacity_policy') if k in self.config})
         summary['config']['local_pool_limits']=dict(self.config['pool_limits'])
         summary['config']['pool_limits']=effective
         from .fair_share import report as fair_report
         summary['fair_share']=fair_report(self.state['tasks'],self.snapshot or {},self.config)
         summary['config']['fair_share']=self.config.get('fair_share',{})
-        atomic(self.root/'status.json',summary)
+        atomic(self.root/'status.json',summary,snapshot=True)
         # An observer/projection update must not stop scheduling or overwrite
         # authoritative scheduler health. Its own failure is reported separately.
         try:
             from .monitor_cache import monitor_snapshot
-            view = monitor_snapshot(summary)
+            view=monitor_snapshot(summary)
             from .plugins import display_labels
             for tid, task in view.get('tasks', {}).items():
                 task.setdefault('spec', {})['labels'] = dict(task.get('spec', {}).get('labels', {}), **display_labels(summary['tasks'][tid],self.config))
-            atomic(self.root/'monitor.json',view)
+            atomic(self.root/'monitor.json',view,snapshot=True)
             (self.root/'monitor-error.json').unlink(missing_ok=True)
         except Exception as error:
             try:atomic(self.root/'monitor-error.json',dict(time=time.time(),error=type(error).__name__+': '+str(error)))
+            except OSError:pass
+            return
+        try:
+            from .brief import publish_index
+            publish_index(self.root,view)
+            (self.root/'brief-error.json').unlink(missing_ok=True)
+        except Exception as error:
+            try:atomic(self.root/'brief-error.json',dict(time=time.time(),error=str(error)))
             except OSError:pass
 
     def tick(self):

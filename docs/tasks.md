@@ -56,3 +56,19 @@ controller is unavailable, preserve existing IDs and wait rather than resubmitti
 Cancellation receipts confirm intent acceptance; terminal task state confirms
 actual completion. `GeometryWorkers` and other scientific orchestration belong
 to the companion adapter package, not the generic Client API.
+
+## Queue inspection and opt-in notifications
+
+Use `cdispatch brief --prefix batch- --limit 12` to read a compact cached
+queue summary. Repeat `--prefix` to match multiple groups of IDs. Use
+`cdispatch plan first.json second.json --json` for independent forecasts
+from the same snapshot, and `cdispatch events --tail 20` for recent events.
+
+A standalone batch task with `restart_from_scratch_safe: true` may set
+`retry_on_preemption: true` to retry after confirmed Slurm preemption within
+its existing attempt budget. This is separate from checkpoint-based resume.
+
+With Telegram configured, `notify_telegram: true` opts a task into start
+and finish messages. `telegram_messages` may provide additional `start`
+or `finish` text. Per-task messages are separate from routine alerts and
+go to the configured authorized chat.

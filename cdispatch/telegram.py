@@ -98,9 +98,11 @@ class Monitor:
         return bool(self.settings.get('notifications',False) and self.state.get('alerts',True))
 
     def notify(self, data=None, now=None):
-        if not self.notifications_enabled(): return
+        from .task_notifications import deliver
         chat=self.settings.get('chat_id')
-        if chat not in self.allowed: return  # Only the explicitly paired private recipient.
+        if chat not in self.allowed: return
+        backlog = deliver(self, chat)
+        if not self.notifications_enabled(): return backlog
         now=time.time() if now is None else now
         data=read_monitor_snapshot(self.root,{}) if data is None else data
         # Persist an activation boundary: old failed jobs are not replayed.
@@ -160,6 +162,8 @@ class Monitor:
         if node_state is not None:self.state['node_conditions']=node_state
         self.state['active_warnings']=current
         self.save()
+
+        return backlog
 
     def save(self):atomic(self.state_path,self.state)
 
@@ -241,8 +245,8 @@ class Monitor:
             ('incidents','Последние предупреждения и ошибки'),('alerts','Уведомления: /alerts on|off'),('help','Справка'))])
         while not self.stop:
             try:
-                self.notify()
-                for update in self.api.call('getUpdates',offset=self.state.get('offset',0),timeout=20,allowed_updates=['message','callback_query']):
+                backlog = self.notify()
+                for update in self.api.call('getUpdates',offset=self.state.get('offset',0),timeout=1 if backlog else 20,allowed_updates=['message','callback_query']):
                     try:self.handle(update)
                     except TelegramError as error:
                         if error.status not in (400,403):raise

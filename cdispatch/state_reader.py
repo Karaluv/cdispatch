@@ -1,5 +1,6 @@
 """Bounded streaming JSON parser shared by persistence and read-only clients."""
 import json
+import os
 from pathlib import Path
 
 
@@ -49,26 +50,28 @@ class JSONStream:
                 if self.eof:raise
                 self.more()
 
-    def object(self, transform=None):
+    def object(self, transform=None, key_filter=None):
         self.consume('{');result={}
         if self.peek()=='}':self.consume('}');return result
         while True:
             key=self.value()
             if not isinstance(key,str):raise ValueError('Invalid monitor cache key')
             self.consume(':');value=self.value()
-            result[key]=transform(value) if transform else value
+            if key_filter is None or key_filter(key):
+                result[key]=transform(value) if transform else value
             if self.peek()=='}':self.consume('}');return result
             self.consume(',')
 
-    def array(self):
+    def array(self, retain=True):
         self.consume('[');result=[]
         if self.peek()==']':self.consume(']');return result
         while True:
-            result.append(self.value())
+            value=self.value()
+            if retain:result.append(value)
             if self.peek()==']':self.consume(']');return result
             self.consume(',')
 
-    def root(self, task_transform=None):
+    def root(self, task_transform=None, task_filter=None, retain_accounting=True):
         self.consume('{');result={}
         if self.peek()=='}':
             self.consume('}')
@@ -78,8 +81,9 @@ class JSONStream:
             key=self.value()
             if not isinstance(key,str):raise ValueError('Invalid monitor cache key')
             self.consume(':')
-            result[key]=(self.object(task_transform) if key=='tasks' else
-                         self.array() if key=='accounting' else self.value())
+            result[key]=(self.object(task_transform,task_filter) if key=='tasks' else
+                         self.array(retain_accounting) if key=='accounting' else
+                         self.array() if key=='events' and self.peek()=='[' else self.value())
             if self.peek()=='}':self.consume('}');break
             self.consume(',')
         if self.peek():raise ValueError('Trailing data in monitor cache')
@@ -99,3 +103,51 @@ def read_scheduler_state(path, default=None):
             return JSONStream(stream, pool_keys=True).root(task_transform=None)
     except FileNotFoundError:
         return default
+
+
+
+def read_status(root, *, transform=None, key_filter=None, accounting=False):
+    """Read one published snapshot, retaining the records needed by the caller."""
+    try:
+        with (Path(root) / 'status.json').open(encoding='utf-8') as stream:
+            size = os.fstat(stream.fileno()).st_size
+            data = JSONStream(stream, max_value_chars=max(size, 65536)).root(
+                transform, key_filter, retain_accounting=accounting)
+    except FileNotFoundError:
+        return {}
+    if not accounting:data.pop('accounting', None)
+    return data
+
+
+def task_records(root, query, allow_prefix=False):
+    """Retain the exact record and at most two alternatives for ambiguity checks."""
+    prefixes = 0
+
+    def matches(key):
+        nonlocal prefixes
+        if key == query:
+            return True
+        if allow_prefix and prefixes < 2 and key.startswith(query):
+            prefixes += 1
+            return True
+        return False
+
+    return read_status(root, key_filter=matches)
+
+def write_status_json(path, output):
+    """Validate then stream the same open snapshot, even during atomic replacement."""
+    import shutil
+    try:
+        stream = path.open(encoding='utf-8')
+    except FileNotFoundError:
+        print('{}', file=output)
+        return
+    with stream:
+        size = os.fstat(stream.fileno()).st_size
+        JSONStream(stream, max_value_chars=max(size, 65536)).root(
+            task_filter=lambda _: False, retain_accounting=False)
+        stream.seek(0)
+        shutil.copyfileobj(stream, output)
+        if size:
+            stream.seek(size - 1)
+            if stream.read() != '\n':output.write('\n')

@@ -12,9 +12,17 @@ import time
 from .common import ACTIVE,atomic,read,tres,mib,lock
 
 
-def envelope(root,config):
-    cfg=config.get('shared_pool',{})
+def desired_size(root,job_id=None):
     desired=read(Path(root)/'pool-size.json',{})
+    successor=desired.get('next_allocation')
+    if successor and job_id!=successor['after_job']:
+        return successor
+    return desired
+
+
+def envelope(root,config,job_id=None):
+    cfg=config.get('shared_pool',{})
+    desired=desired_size(root,job_id)
     cpus=int(desired.get('cpus',cfg.get('cpus',1)));mem=int(desired.get('mem_mib',cfg.get('mem_mib',512)))
     if not cfg.get('enabled'):return 1,512
     if not cfg.get('reserve_cpus',1)<cpus<=cfg.get('max_cpus',8) or not cfg.get('reserve_mem_mib',512)<mem<=cfg.get('max_mem_mib',16384):raise ValueError('Shared pool size outside configured bounds')
@@ -36,13 +44,16 @@ def pool_snapshot(root,config,snapshot,tasks):
     active=[t for t in tasks.values() if t['state'] in ACTIVE and t.get('selection',{}).get('shared') and t.get('job_id')==job['JobId']]
     from .scheduler import shape
     used=[shape(t['selection']['profile']) for t in active]
-    target=envelope(root,config)
+    interactive_cpus=sum(r['cpus'] for t,r in zip(active,used) if t['spec'].get('interactive'))
+    target=envelope(root,config,job_id)
     try:remaining=max(0,datetime.fromisoformat(job['EndTime']).timestamp()-time.time()-150)
     except (KeyError,ValueError):remaining=0
     snapshot['shared_pool']=dict(job_id=job['JobId'],node=job.get('NodeList'),partition=job.get('Partition'),
         cpus=cpus,mem_mib=mem,used_cpus=cfg.get('reserve_cpus',1)+sum(x['cpus'] for x in used),
         used_mem_mib=cfg.get('reserve_mem_mib',512)+sum(x['mem_mib'] for x in used),handlers=len(active),
-        remaining_minutes=int(remaining//60),draining=target!=(cpus,mem),target_cpus=target[0],target_mem_mib=target[1])
+        remaining_minutes=int(remaining//60),draining=target!=(cpus,mem),target_cpus=target[0],target_mem_mib=target[1],
+        interactive_used_cpus=interactive_cpus,
+        interactive_reserve_cpus=int(desired_size(root,job_id).get('interactive_reserve_cpus',0)))
 
 
 def selection(spec,snapshot,config):
@@ -76,9 +87,13 @@ def selection(spec,snapshot,config):
             key=budget['env']
             p['env'][key]=str(min(int(p['env'][key]),(p['wall_minutes']-budget['reserve_minutes'])*60))
         if p['wall_minutes']<1 or p['wall_minutes']>pool['remaining_minutes']:reasons.add('shared allocation remaining walltime is insufficient');continue
-        if pool['used_cpus']+p['threads']>pool['cpus'] or pool['used_mem_mib']+memory(p)>pool['mem_mib']:
+        cpu_limit=pool['cpus']
+        if not spec.get('interactive'):
+            cpu_limit-=max(0,pool.get('interactive_reserve_cpus',0)-pool.get('interactive_used_cpus',0))
+        if pool['used_cpus']+p['threads']>cpu_limit or pool['used_mem_mib']+memory(p)>pool['mem_mib']:
             reasons.add('shared pool CPU/RAM capacity; wait for handlers or safe resize');continue
         selected=dict(shared=True,pool_job_id=pool['job_id'],user=config['owner'],profile=p,nodes=[pool['node']],mem_mib=memory(p))
+        if spec.get('interactive'):selected['interactive']=True
         options.append(selected)
     if not options:return None,'; '.join(sorted(reasons)) or 'no qualified shared profile'
     return min(options,key=lambda s:selection_score(spec,s,config)),'ready in shared allocation'
@@ -194,6 +209,7 @@ def reconcile(daemon,task,jobs,accounting):
 def maybe_grow(daemon,ready):
     cfg=daemon.config.get('shared_pool',{});pool=daemon.snapshot.get('shared_pool')
     if not cfg.get('auto_grow') or not pool or pool['draining']:return
+    if not desired_size(daemon.root,pool['job_id']).get('auto_grow',True):return
     from .scheduler import memory
     for task in ready:
         if task['spec']['kind']!='shared' or time.time()-task['created']<cfg.get('grow_after_seconds',60):continue

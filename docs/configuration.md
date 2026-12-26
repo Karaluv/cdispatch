@@ -53,3 +53,25 @@ The broker checks managed attempt paths, selected user and permitted operations.
 Existing workdirs are not recursively chmod'ed. Delegation cannot bypass shared
 Slurm association/QoS limits. Test with authorized accounts on the target cluster
 before enabling it; unit tests cannot establish cluster ACL or QoS correctness.
+
+## Optional capacity policies
+
+Under `capacity_policy`, set `lookahead_seconds` and
+`cpu_reservations_per_size` to reserve CPU shapes at known natural job ends.
+For example, `{"32": 1}` reserves at most one matching 32-CPU opportunity.
+`gpu_headroom` maps GPU types (and optionally `default`) to pairs of host
+CPUs and MiB reserved per unallocated accelerator. `gpu_order` orders GPU
+type preferences. `largest_cpu_first` and `pack_small_cpu` tune selection
+among feasible shapes.
+
+`automatic_cpu_backfill` allows qualified nonexperimental CPU work to use
+a planned node when the requested walltime plus the configured safety margin
+fits a known window. `protect_running_seconds` protects older allocations
+from automatic displacement, with explicit `pause` tags identifying
+checkpoint candidates. Set `full_node_cpu_counts` to the site's eligible
+full-node sizes to enable urgent full-node checkpoint planning. This still
+requires a compatible task profile and verified checkpoint contracts.
+
+`walltime_rules` may match task labels and profile fields to apply an
+administrator-approved `wall_minutes` value to a planning copy. A rule
+applies only when it uniquely matches that nonexperimental batch profile.
